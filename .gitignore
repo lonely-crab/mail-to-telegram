@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.venv/
+config.toml
+data/
+.DS_Store

@@ -1,0 +1,33 @@
+[telegram]
+token = "PUT_BOT_TOKEN_HERE"
+owner_id = 123456789
+
+[service]
+poll_seconds = 60
+max_message_mb = 15
+batch_size = 30
+
+[ai]
+# The Ollama server must run locally; classification is optional.
+enabled = false
+url = "http://ollama:11434"
+model = "qwen2.5:0.5b"
+timeout_seconds = 40
+
+[[accounts]]
+id = "gmail-personal"
+address = "yourname@gmail.com"
+host = "imap.gmail.com"
+port = 993
+username = "yourname@gmail.com"
+password = "PUT_APP_PASSWORD_HERE"
+folder = "INBOX"
+
+[[accounts]]
+id = "mail-personal"
+address = "yourname@mail.ru"
+host = "imap.mail.ru"
+port = 993
+username = "yourname@mail.ru"
+password = "PUT_APP_PASSWORD_HERE"
+folder = "INBOX"
