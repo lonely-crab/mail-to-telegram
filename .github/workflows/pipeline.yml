@@ -1,0 +1,130 @@
+name: CI and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mail-to-telegram-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-lint-build:
+    name: Tests, lint and Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install linter
+        run: python -m pip install --disable-pip-version-check ruff==0.11.13
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check lint
+        run: ruff check .
+
+      - name: Check formatting
+        run: ruff format --check .
+
+      - name: Validate Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build Docker image
+        run: docker build --tag mail-to-telegram:ci .
+
+  deploy:
+    name: Deploy to server
+    needs: test-lint-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Prepare SSH and runtime configuration
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+          MAILBOT_CONFIG: ${{ secrets.MAILBOT_CONFIG }}
+        run: |
+          set -euo pipefail
+          : "${SSH_PRIVATE_KEY:?Set SSH_PRIVATE_KEY in GitHub Actions secrets}"
+          : "${SSH_KNOWN_HOSTS:?Set SSH_KNOWN_HOSTS in GitHub Actions secrets}"
+          : "${SSH_HOST:?Set SSH_HOST in GitHub Actions secrets}"
+          : "${SSH_PORT:?Set SSH_PORT in GitHub Actions secrets}"
+          : "${SSH_USER:?Set SSH_USER in GitHub Actions secrets}"
+          : "${DEPLOY_PATH:?Set DEPLOY_PATH in GitHub Actions secrets}"
+          : "${MAILBOT_CONFIG:?Set MAILBOT_CONFIG in GitHub Actions secrets}"
+          [[ "$SSH_PORT" =~ ^[0-9]{1,5}$ ]] && (( SSH_PORT > 0 && SSH_PORT <= 65535 ))
+          [[ "$SSH_USER" =~ ^[a-z_][a-zA-Z0-9_-]*[$]?$ ]]
+          [[ "$DEPLOY_PATH" =~ ^/[A-Za-z0-9._/-]+$ ]] && [[ "$DEPLOY_PATH" != *".."* ]]
+
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          printf '%s\n' "$SSH_PRIVATE_KEY" > "$RUNNER_TEMP/deploy_key"
+          chmod 600 "$RUNNER_TEMP/deploy_key"
+
+          printf '%s' "$MAILBOT_CONFIG" > "$RUNNER_TEMP/config.toml"
+          chmod 600 "$RUNNER_TEMP/config.toml"
+          python - "$RUNNER_TEMP/config.toml" <<'PY'
+          import sys
+          from mailbot.config import load_config
+          load_config(sys.argv[1])
+          PY
+
+      - name: Publish source and config to server
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          SSH=(ssh -i "$RUNNER_TEMP/deploy_key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes)
+          "${SSH[@]}" "$SSH_USER@$SSH_HOST" "mkdir -p '$DEPLOY_PATH/data' && chmod 700 '$DEPLOY_PATH/data'"
+          rsync -az \
+            --exclude='.git/' \
+            --exclude='.github/' \
+            --exclude='.venv/' \
+            --exclude='__pycache__/' \
+            --exclude='config.toml' \
+            --exclude='data/' \
+            -e "ssh -i $RUNNER_TEMP/deploy_key -p $SSH_PORT -o BatchMode=yes -o StrictHostKeyChecking=yes" \
+            ./ "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/"
+          scp -i "$RUNNER_TEMP/deploy_key" -P "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$RUNNER_TEMP/config.toml" "$SSH_USER@$SSH_HOST:$DEPLOY_PATH/config.toml"
+          "${SSH[@]}" "$SSH_USER@$SSH_HOST" "chmod 600 '$DEPLOY_PATH/config.toml'"
+
+      - name: Rebuild and restart bot container
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_PORT: ${{ secrets.SSH_PORT }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+        run: |
+          set -euo pipefail
+          ssh -i "$RUNNER_TEMP/deploy_key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            "$SSH_USER@$SSH_HOST" \
+            "cd '$DEPLOY_PATH' && export HOST_UID=\$(id -u) HOST_GID=\$(id -g) && docker compose config --quiet && docker compose up -d --build --force-recreate mailbot && docker compose ps mailbot"
+
+      - name: Remove temporary credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/config.toml"
