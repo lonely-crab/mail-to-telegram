@@ -39,15 +39,16 @@ nano config.toml
 3. Добавьте блок для каждого Gmail, удалите неиспользуемые примеры. `id` должен содержать только латинские буквы, цифры, `_` и `-` и не меняться между запусками. Пароли и другие строки TOML заключаются в двойные кавычки; кавычки и обратные слеши внутри строки экранируются по правилам TOML.
 4. Для первого запуска оставьте `[ai] enabled = false`.
 
-Контейнер должен иметь доступ к файлам, принадлежащим вашему пользователю. Перед командами Compose задайте UID и GID пользователя сервера:
+Контейнер должен иметь доступ к конфигу и каталогу `data/`. Для rootless Docker (рекомендуемый вариант для отдельного пользователя) укажите `DOCKER_HOST` и запускайте процесс с UID/GID `0:0` внутри контейнера: в rootless user namespace это соответствует владельцу rootless Docker daemon на хосте.
 
 ```bash
-export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+export HOST_UID=0 HOST_GID=0
 docker compose up -d --build
 docker compose logs --tail 50 mailbot
 ```
 
-В новых сессиях терминала повторяйте `export` перед `docker compose up`, чтобы сохранить правильные права. После запуска отправьте боту `/status`. Дождитесь успешной проверки каждого ящика, затем отправьте **новое** тестовое письмо. История, существовавшая на момент первого успешного подключения каждого ящика, не импортируется. Если запуск был неуспешным, начальная позиция ещё не установлена.
+Повторяйте эти `export` в новых SSH-сессиях. После запуска отправьте боту `/status`. Дождитесь успешной проверки каждого ящика, затем отправьте **новое** тестовое письмо. История, существовавшая на момент первого успешного подключения каждого ящика, не импортируется. Если запуск был неуспешным, начальная позиция ещё не установлена. При работе через обычный rootful Docker вместо rootless задайте `HOST_UID` и `HOST_GID` равными UID/GID владельца `config.toml` и `data/`.
 
 Посмотреть состояние и перезапустить после правки `config.toml`:
 
@@ -66,10 +67,67 @@ Workflow `.github/workflows/pipeline.yml` запускается на кажды
 ### Настройка GitHub
 
 1. Создайте GitHub repository, добавьте в него проект и отправьте ветку `main`. Никогда не коммитьте `config.toml`, `data/`, ключи или пароли.
-2. В **Settings → Environments** создайте environment `production`. В **Settings → Environments → production → Environment secrets** добавьте значения из таблицы ниже. Можно включить required reviewers для ручного подтверждения деплоя.
-3. Создайте отдельный SSH-ключ для GitHub Actions. Добавьте его **публичную** часть в `~/.ssh/authorized_keys` пользователя на сервере. У этого пользователя должен быть доступ к Docker без `sudo`, права на каталог деплоя и установленный `rsync`.
-4. Добавьте host key сервера в `SSH_KNOWN_HOSTS` из доверенного источника и сверьте fingerprint с администратором или панелью сервера. Не используйте непроверенный результат `ssh-keyscan` как единственный источник доверия.
-5. Создайте secret `MAILBOT_CONFIG` — полное содержимое корректного `config.toml` с токеном бота, вашим ID и всеми IMAP-данными. TOML можно вставить как многострочное значение. GitHub ограничивает размер одного secret 48 КБ.
+2. Создайте на сервере отдельную учётную запись `mailbot-deploy`. **Не добавляйте её в группу `docker`**: доступ к rootful Docker фактически даёт root-права и контроль над VPN-контейнерами и файлами хоста.
+
+   ```bash
+   sudo adduser --disabled-password --gecos "" mailbot-deploy
+   sudo apt-get update
+   sudo apt-get install -y uidmap dbus-user-session rsync
+   ```
+
+   Проверьте, что для пользователя выделено не менее 65 536 subordinate UID/GID:
+
+   ```bash
+   grep '^mailbot-deploy:' /etc/subuid /etc/subgid
+   ```
+
+   Если записей нет или диапазон короче 65 536, администратор должен назначить **свободный, не пересекающийся** диапазон через `usermod --add-subuids` и `usermod --add-subgids`. Установите `dockerd-rootless-setuptool.sh` (если его нет — пакет `docker-ce-rootless-extras` из настроенного Docker APT-репозитория). Затем включите пользовательский systemd-сервис при старте:
+
+   ```bash
+   sudo loginctl enable-linger mailbot-deploy
+   sudo -iu mailbot-deploy
+   dockerd-rootless-setuptool.sh install --force
+   export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+   docker info
+   docker compose version
+   ```
+
+   `--force` нужен, когда системный rootful Docker уже работает; **не останавливайте и не отключайте его**, если он обслуживает Amnezia VPN. Rootless daemon пользователя будет отдельным и workflow обращается только к нему. Проверьте, что в `docker info` указана опция `rootless`. Подробности и ограничения — [официальная инструкция Docker Rootless mode](https://docs.docker.com/engine/security/rootless/).
+
+   Подготовьте каталог приложения от имени root, но владельцем назначьте deploy-пользователя:
+
+   ```bash
+   sudo install -d -o mailbot-deploy -g mailbot-deploy -m 750 /opt/mail-to-telegram
+   ```
+
+3. Создайте отдельный SSH-ключ только для GitHub Actions. Подготовьте `authorized_keys` и добавьте туда соответствующий **публичный** ключ; слово `restrict` должно стоять перед типом ключа:
+
+   ```bash
+   sudo install -d -o mailbot-deploy -g mailbot-deploy -m 700 /home/mailbot-deploy/.ssh
+   sudoedit /home/mailbot-deploy/.ssh/authorized_keys
+   # строка в файле: restrict ssh-ed25519 AAAA... github-actions-mailbot
+   sudo chown mailbot-deploy:mailbot-deploy /home/mailbot-deploy/.ssh/authorized_keys
+   sudo chmod 600 /home/mailbot-deploy/.ssh/authorized_keys
+   ```
+
+   Это запрещает SSH forwarding, PTY и пользовательские SSH rc, но оставляет rsync и удалённые команды деплоя. Храните приватную часть только в GitHub Secret `SSH_PRIVATE_KEY`.
+4. Для запрета пароля именно этому пользователю добавьте в конец `/etc/ssh/sshd_config`:
+
+   ```text
+   Match User mailbot-deploy
+       AuthenticationMethods publickey
+       PasswordAuthentication no
+       KbdInteractiveAuthentication no
+       AllowTcpForwarding no
+       X11Forwarding no
+       PermitTTY no
+   ```
+
+   Проверьте конфигурацию командой `sudo sshd -t` и перезагрузите SSH: `sudo systemctl reload ssh`. Оставьте текущую административную SSH-сессию открытой, пока не проверите вход новым deploy-ключом.
+
+5. В **Settings → Environments** создайте environment `production`. В **Settings → Environments → production → Environment secrets** добавьте значения из таблицы ниже. Можно включить required reviewers для ручного подтверждения деплоя.
+6. Добавьте host key сервера в `SSH_KNOWN_HOSTS` из доверенного источника и сверьте fingerprint с администратором или панелью сервера. Не используйте непроверенный результат `ssh-keyscan` как единственный источник доверия.
+7. Создайте secret `MAILBOT_CONFIG` — полное содержимое корректного `config.toml` с токеном бота, вашим ID и всеми IMAP-данными. TOML можно вставить как многострочное значение. GitHub ограничивает размер одного secret 48 КБ.
 
 Обязательные secrets окружения `production`:
 
@@ -83,7 +141,7 @@ Workflow `.github/workflows/pipeline.yml` запускается на кажды
 | `DEPLOY_PATH` | Абсолютный путь каталога проекта, например `/opt/mail-to-telegram` |
 | `MAILBOT_CONFIG` | Полный TOML-конфиг приложения с секретами |
 
-GitHub Actions runner должен иметь сетевой SSH-доступ к серверу. На сервере заранее установите Docker Engine, Compose plugin и `rsync`; включите пользователя деплоя в группу `docker` и перелогиньтесь, проверьте команду `docker compose version`. При первом деплое каталог приложения создаётся workflow; заранее проверьте свободное место. Локальная модель не включается самим workflow: если она уже запущена через Compose profile `ai`, деплой пересоздаст только `mailbot`, сохранив Ollama и его volume.
+GitHub Actions runner должен иметь сетевой SSH-доступ к серверу. На сервере заранее установите Docker Engine/CLI, Compose plugin, rootless extras и `rsync`. Создайте environment `production` и заполните все secrets. Workflow создаёт `data/` при первом запуске, а остальные файлы хранит в `/opt/mail-to-telegram`; заранее проверьте свободное место и замените путь в `DEPLOY_PATH`, если выбрали другой. Он явно задаёт `DOCKER_HOST` пользовательского rootless daemon и `HOST_UID=0 HOST_GID=0` для корректного доступа к volume в rootless user namespace. Rootful Docker и контейнеры Amnezia не затрагиваются. Локальная модель не включается самим workflow: если она уже запущена через rootless Compose profile `ai`, деплой пересоздаст только `mailbot`, сохранив Ollama и его volume.
 
 ### Проверки локально
 

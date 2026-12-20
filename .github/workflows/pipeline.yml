@@ -100,7 +100,7 @@ jobs:
           set -euo pipefail
           SSH=(ssh -i "$RUNNER_TEMP/deploy_key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes)
           "${SSH[@]}" "$SSH_USER@$SSH_HOST" "mkdir -p '$DEPLOY_PATH/data' && chmod 700 '$DEPLOY_PATH/data'"
-          rsync -az \
+          rsync -az --no-owner --no-group \
             --exclude='.git/' \
             --exclude='.github/' \
             --exclude='.venv/' \
@@ -123,7 +123,7 @@ jobs:
           set -euo pipefail
           ssh -i "$RUNNER_TEMP/deploy_key" -p "$SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             "$SSH_USER@$SSH_HOST" \
-            "cd '$DEPLOY_PATH' && export HOST_UID=\$(id -u) HOST_GID=\$(id -g) && docker compose config --quiet && docker compose up -d --build --force-recreate mailbot && docker compose ps mailbot"
+            "cd '$DEPLOY_PATH' && export HOST_UID=0 HOST_GID=0 && export DOCKER_HOST=unix:///run/user/\$(id -u)/docker.sock && docker compose config --quiet && docker compose up -d --build --force-recreate mailbot && docker compose ps mailbot"
 
       - name: Remove temporary credentials
         if: always()

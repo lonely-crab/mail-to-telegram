@@ -39,15 +39,16 @@ Edit the file:
 3. Add a block for each Gmail account and remove unused examples. IDs may contain Latin letters, digits, `_`, and `-`; keep each ID stable across restarts. TOML strings are double-quoted; escape embedded quotes and backslashes as required by TOML.
 4. For the initial run keep `[ai] enabled = false`.
 
-The container must be able to read files owned by your server user. Export the UID and GID before running Compose:
+The container must be able to read the config and `data/` directory. For rootless Docker (recommended for a dedicated deploy user), set `DOCKER_HOST` and run the process as UID/GID `0:0` inside the container: in the rootless user namespace this maps to the rootless daemon owner on the host.
 
 ```bash
-export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+export HOST_UID=0 HOST_GID=0
 docker compose up -d --build
 docker compose logs --tail 50 mailbot
 ```
 
-Repeat the `export` in new terminal sessions before `docker compose up` to preserve ownership. Send `/status` to the bot. Wait for a successful check of each mailbox, then send a **new** test email. Mail already present at the first successful connection of each mailbox is not imported. A failed first connection does not establish the initial cursor.
+Repeat these exports in new SSH sessions. Send `/status` to the bot. Wait for a successful check of each mailbox, then send a **new** test email. Mail already present at the first successful connection of each mailbox is not imported. A failed first connection does not establish the initial cursor. With regular rootful Docker instead of rootless, set `HOST_UID` and `HOST_GID` to the owner IDs of `config.toml` and `data/`.
 
 Inspect state and restart after editing `config.toml`:
 
@@ -66,10 +67,67 @@ The `.github/workflows/pipeline.yml` workflow runs on every push and pull reques
 ### GitHub setup
 
 1. Create a GitHub repository, add the project and push the `main` branch. Never commit `config.toml`, `data/`, keys or passwords.
-2. Create a `production` environment under **Settings → Environments**. Add the secrets below under **Settings → Environments → production → Environment secrets**. You can enable required reviewers to approve deployments manually.
-3. Create a dedicated SSH key for GitHub Actions. Add its **public** key to `~/.ssh/authorized_keys` for the server user. That user needs Docker access without `sudo`, permission to write to the deploy directory, and `rsync` installed.
-4. Add the server host key to `SSH_KNOWN_HOSTS` from a trusted source and verify its fingerprint with the server administrator/provider panel. Do not use an unverified `ssh-keyscan` result as the sole trust source.
-5. Create the `MAILBOT_CONFIG` secret containing the complete valid `config.toml`, including the bot token, your ID and all IMAP credentials. Paste it as a multiline secret. GitHub limits each secret to 48 KB.
+2. Create a dedicated `mailbot-deploy` server account. **Do not add it to the `docker` group**: access to rootful Docker is effectively root access and grants control over the VPN containers and host files.
+
+   ```bash
+   sudo adduser --disabled-password --gecos "" mailbot-deploy
+   sudo apt-get update
+   sudo apt-get install -y uidmap dbus-user-session rsync
+   ```
+
+   Verify that this account has at least 65,536 subordinate UIDs/GIDs allocated:
+
+   ```bash
+   grep '^mailbot-deploy:' /etc/subuid /etc/subgid
+   ```
+
+   If entries are missing or the range is shorter than 65,536, have an administrator allocate **free, non-overlapping** ranges with `usermod --add-subuids` and `usermod --add-subgids`. Install `dockerd-rootless-setuptool.sh` (if missing, install `docker-ce-rootless-extras` from the configured Docker APT repository). Enable the user systemd service at boot:
+
+   ```bash
+   sudo loginctl enable-linger mailbot-deploy
+   sudo -iu mailbot-deploy
+   dockerd-rootless-setuptool.sh install --force
+   export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
+   docker info
+   docker compose version
+   ```
+
+   `--force` is needed while the system rootful Docker daemon is running; **do not stop or disable it** if it hosts Amnezia VPN. The deploy account's rootless daemon is separate and the workflow connects only to that daemon. Confirm `docker info` shows the `rootless` security option. See Docker's [official Rootless mode guide](https://docs.docker.com/engine/security/rootless/) for requirements and limitations.
+
+   Create the app directory as root but assign ownership to the deploy user:
+
+   ```bash
+   sudo install -d -o mailbot-deploy -g mailbot-deploy -m 750 /opt/mail-to-telegram
+   ```
+
+3. Create a separate SSH key only for GitHub Actions. Prepare `authorized_keys` and add its matching **public** key; `restrict` must come before the key type:
+
+   ```bash
+   sudo install -d -o mailbot-deploy -g mailbot-deploy -m 700 /home/mailbot-deploy/.ssh
+   sudoedit /home/mailbot-deploy/.ssh/authorized_keys
+   # line in the file: restrict ssh-ed25519 AAAA... github-actions-mailbot
+   sudo chown mailbot-deploy:mailbot-deploy /home/mailbot-deploy/.ssh/authorized_keys
+   sudo chmod 600 /home/mailbot-deploy/.ssh/authorized_keys
+   ```
+
+   This disables SSH forwarding, PTY and user SSH rc while allowing rsync and remote deployment commands. Store the private key only in the GitHub `SSH_PRIVATE_KEY` secret.
+4. To disable password authentication for this account only, append this block to `/etc/ssh/sshd_config`:
+
+   ```text
+   Match User mailbot-deploy
+       AuthenticationMethods publickey
+       PasswordAuthentication no
+       KbdInteractiveAuthentication no
+       AllowTcpForwarding no
+       X11Forwarding no
+       PermitTTY no
+   ```
+
+   Validate it with `sudo sshd -t`, then reload SSH with `sudo systemctl reload ssh`. Keep the current administrator SSH session open until login with the deploy key has been verified.
+
+5. Create a `production` environment under **Settings → Environments**. Add the secrets below under **Settings → Environments → production → Environment secrets**. You can enable required reviewers to approve deployments manually.
+6. Add the server host key to `SSH_KNOWN_HOSTS` from a trusted source and verify its fingerprint with the server administrator/provider panel. Do not use an unverified `ssh-keyscan` result as the sole trust source.
+7. Create the `MAILBOT_CONFIG` secret containing the complete valid `config.toml`, including the bot token, your ID and all IMAP credentials. Paste it as a multiline secret. GitHub limits each secret to 48 KB.
 
 Required `production` environment secrets:
 
@@ -83,7 +141,7 @@ Required `production` environment secrets:
 | `DEPLOY_PATH` | Absolute project directory, e.g. `/opt/mail-to-telegram` |
 | `MAILBOT_CONFIG` | Complete application TOML including its secrets |
 
-The GitHub Actions runner must have network SSH access to the server. Install Docker Engine, the Compose plugin and `rsync` on the server in advance; add the deploy user to the `docker` group, re-login and verify `docker compose version`. On first deployment, the workflow creates the app directory; check disk space first. The workflow does not enable the local model itself: if it is already running under the `ai` Compose profile, deployment recreates only `mailbot` and preserves Ollama and its volume.
+The GitHub Actions runner must have network SSH access to the server. Install Docker Engine/CLI, the Compose plugin, rootless extras and `rsync` on the server. Create the `production` environment and populate all secrets. The workflow creates `data/` on first deployment and puts other app files in `/opt/mail-to-telegram`; check disk space and adjust `DEPLOY_PATH` if you chose another path. It explicitly sets `DOCKER_HOST` to the user's rootless daemon and `HOST_UID=0 HOST_GID=0` for volume access in the rootless user namespace. The rootful Docker daemon and Amnezia containers are not touched. The workflow does not enable the local model itself: if it is already running under the rootless `ai` Compose profile, deployment recreates only `mailbot` and preserves Ollama and its volume.
 
 ### Run checks locally
 
