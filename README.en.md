@@ -72,7 +72,7 @@ The `.github/workflows/pipeline.yml` workflow runs on every push and pull reques
    ```bash
    sudo adduser --disabled-password --gecos "" mailbot-deploy
    sudo apt-get update
-   sudo apt-get install -y uidmap dbus-user-session rsync
+   sudo apt-get install -y uidmap dbus-user-session slirp4netns curl rsync docker-compose-v2
    ```
 
    Verify that this account has at least 65,536 subordinate UIDs/GIDs allocated:
@@ -81,22 +81,10 @@ The `.github/workflows/pipeline.yml` workflow runs on every push and pull reques
    grep '^mailbot-deploy:' /etc/subuid /etc/subgid
    ```
 
-   If entries are missing or the range is shorter than 65,536, have an administrator allocate **free, non-overlapping** ranges with `usermod --add-subuids` and `usermod --add-subgids`. Install `dockerd-rootless-setuptool.sh` (if missing, install `docker-ce-rootless-extras` from the configured Docker APT repository). Enable the user systemd service at boot:
+   If entries are missing or the range is shorter than 65,536, have an administrator allocate **free, non-overlapping** ranges with `usermod --add-subuids` and `usermod --add-subgids`. Enable user services at boot and prepare the app directory:
 
    ```bash
    sudo loginctl enable-linger mailbot-deploy
-   sudo -iu mailbot-deploy
-   dockerd-rootless-setuptool.sh install --force
-   export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
-   docker info
-   docker compose version
-   ```
-
-   `--force` is needed while the system rootful Docker daemon is running; **do not stop or disable it** if it hosts Amnezia VPN. The deploy account's rootless daemon is separate and the workflow connects only to that daemon. Confirm `docker info` shows the `rootless` security option. See Docker's [official Rootless mode guide](https://docs.docker.com/engine/security/rootless/) for requirements and limitations.
-
-   Create the app directory as root but assign ownership to the deploy user:
-
-   ```bash
    sudo install -d -o mailbot-deploy -g mailbot-deploy -m 750 /opt/mail-to-telegram
    ```
 
@@ -111,6 +99,7 @@ The `.github/workflows/pipeline.yml` workflow runs on every push and pull reques
    ```
 
    This disables SSH forwarding, PTY and user SSH rc while allowing rsync and remote deployment commands. Store the private key only in the GitHub `SSH_PRIVATE_KEY` secret.
+
 4. To disable password authentication for this account only, append this block to `/etc/ssh/sshd_config`:
 
    ```text
@@ -125,9 +114,29 @@ The `.github/workflows/pipeline.yml` workflow runs on every push and pull reques
 
    Validate it with `sudo sshd -t`, then reload SSH with `sudo systemctl reload ssh`. Keep the current administrator SSH session open until login with the deploy key has been verified.
 
-5. Create a `production` environment under **Settings → Environments**. Add the secrets below under **Settings → Environments → production → Environment secrets**. You can enable required reviewers to approve deployments manually.
-6. Add the server host key to `SSH_KNOWN_HOSTS` from a trusted source and verify its fingerprint with the server administrator/provider panel. Do not use an unverified `ssh-keyscan` result as the sole trust source.
-7. Create the `MAILBOT_CONFIG` secret containing the complete valid `config.toml`, including the bot token, your ID and all IMAP credentials. Paste it as a multiline secret. GitHub limits each secret to 48 KB.
+5. Set up rootless Docker. On Ubuntu installed from the system `docker.io` package, `dockerd-rootless-setuptool.sh` may not be available. After configuring the SSH key, connect directly from a trusted computer as `mailbot-deploy`—not via `sudo -iu`, so SSH/systemd sets `XDG_RUNTIME_DIR`—and run Docker's official standalone installer:
+
+   ```bash
+   SSH_PORT=22
+   SERVER=your-server.example
+   ssh -i ~/.ssh/mailbot-deploy -p "$SSH_PORT" "mailbot-deploy@$SERVER" \
+     'curl -fsSL https://get.docker.com/rootless -o "$HOME/get-docker-rootless.sh" && FORCE_ROOTLESS_INSTALL=1 sh "$HOME/get-docker-rootless.sh"'
+   ```
+
+   Replace `SSH_PORT` and `SERVER` with the external SSH port and server address. The installer stores a separate set of Docker binaries in the user's home directory. `FORCE_ROOTLESS_INSTALL=1` allows installation while rootful Docker is running; it does **not** stop the system Docker daemon used by Amnezia. Verify the script against [Docker's official repository](https://github.com/docker/docker-install/blob/master/rootless-install.sh). If Ubuntu blocks installation because of `apparmor_restrict_unprivileged_userns`, apply the installer's suggested rule only to `rootlesskit`; do not disable AppArmor globally.
+
+   Verify the daemon and enable its user service:
+
+   ```bash
+   ssh -i ~/.ssh/mailbot-deploy -p "$SSH_PORT" "mailbot-deploy@$SERVER" \
+     'export PATH="$HOME/bin:$PATH"; export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"; systemctl --user enable --now docker.service; docker info; docker compose version'
+   ```
+
+   Confirm `docker info` shows `rootless` and Compose reports version 2. `docker-compose` version 1.x is not a substitute for the `docker compose` command.
+
+6. Create a `production` environment under **Settings → Environments**. Add the secrets below under **Settings → Environments → production → Environment secrets**. You can enable required reviewers to approve deployments manually.
+7. Add the server host key to `SSH_KNOWN_HOSTS` from a trusted source and verify its fingerprint with the server administrator/provider panel. Do not use an unverified `ssh-keyscan` result as the sole trust source.
+8. Create the `MAILBOT_CONFIG` secret containing the complete valid `config.toml`, including the bot token, your ID and all IMAP credentials. Paste it as a multiline secret. GitHub limits each secret to 48 KB.
 
 Required `production` environment secrets:
 
@@ -141,7 +150,7 @@ Required `production` environment secrets:
 | `DEPLOY_PATH` | Absolute project directory, e.g. `/opt/mail-to-telegram` |
 | `MAILBOT_CONFIG` | Complete application TOML including its secrets |
 
-The GitHub Actions runner must have network SSH access to the server. Install Docker Engine/CLI, the Compose plugin, rootless extras and `rsync` on the server. Create the `production` environment and populate all secrets. The workflow creates `data/` on first deployment and puts other app files in `/opt/mail-to-telegram`; check disk space and adjust `DEPLOY_PATH` if you chose another path. It explicitly sets `DOCKER_HOST` to the user's rootless daemon and `HOST_UID=0 HOST_GID=0` for volume access in the rootless user namespace. The rootful Docker daemon and Amnezia containers are not touched. The workflow does not enable the local model itself: if it is already running under the rootless `ai` Compose profile, deployment recreates only `mailbot` and preserves Ollama and its volume.
+The GitHub Actions runner must have network SSH access to the server. Install Docker CLI, Compose v2, rootless Docker and `rsync` on the server. Create the `production` environment and populate all secrets. The workflow creates `data/` on first deployment and puts other app files in `/opt/mail-to-telegram`; check disk space and adjust `DEPLOY_PATH` if you chose another path. It explicitly sets `DOCKER_HOST` to the user's rootless daemon and `HOST_UID=0 HOST_GID=0` for volume access in the rootless user namespace. The rootful Docker daemon and Amnezia containers are not touched. The workflow starts only `mailbot`: Ollama and its model are not installed or started automatically. They require a separate manual step described below.
 
 ### Run checks locally
 
@@ -184,15 +193,22 @@ By default only headers are fetched for messages larger than 15 MiB: a notificat
 
 ## Local model (experimental)
 
-Stability, speed, and accuracy on 1 vCPU / 1 GB RAM are not guaranteed; the model may not fit in memory. Start without it and monitor available memory, disk and latency. To try it:
+**The model is not deployed automatically.** The Ollama service in `compose.yaml` is under the optional `ai` profile; CI/CD does not start it or download a model. Keep `ai.enabled = false` in `MAILBOT_CONFIG` for the initial deployment. The bot works without AI: it applies rules and built-in filters, and forwards ambiguous messages.
+
+On your 1 vCPU / 1 GB RAM server, a local model is unlikely to fit in available memory: Ollama plus the model may exhaust memory and stop processes. Keep AI disabled for now. If you move the service to a server with more RAM headroom and want to test a model, run these commands **as `mailbot-deploy`**:
 
 ```bash
-export HOST_UID="$(id -u)" HOST_GID="$(id -g)"
+cd /opt/mail-to-telegram
+export PATH="$HOME/bin:$PATH"
+export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"
 docker compose --profile ai up -d ollama
 docker compose exec ollama ollama pull qwen2.5:0.5b
+docker compose exec ollama ollama list
 ```
 
-Set `enabled = true`, `url = "http://ollama:11434"`, and `model = "qwen2.5:0.5b"` in the config; recreate the bot: `docker compose up -d --force-recreate mailbot`. To stop the model, disable AI in config, recreate the bot, and run `docker compose --profile ai stop ollama`.
+`--profile ai` starts the separate Ollama container through **rootless** Docker, `ollama pull` downloads the model into a persistent volume, and `ollama list` verifies it is present. Downloading requires network access and disk space.
+
+After testing the model, edit the `MAILBOT_CONFIG` secret in the GitHub `production` environment: set `ai.enabled = true`, `url = "http://ollama:11434"`, and the downloaded model name. Updating a secret alone does not restart the bot; the value is applied to `config.toml` on the next successful deployment from `main`. The workflow recreates only `mailbot`, leaving an already-running Ollama container and its volume intact. To disable AI, set `enabled = false`, deploy with the updated secret, and optionally stop the model with `docker compose --profile ai stop ollama`.
 
 Classification requests are not sent to an external AI API. The Ollama image and model are downloaded from the network; selected parts of messages are passed to the model over the local Compose network. This project does not apply firewall restrictions to Ollama's network access. Models can misclassify or follow instructions in email, so do not rely on them for critical notifications. The model has no tools to control mail, rules or the bot. If it is unavailable, the email is sent.
 
